@@ -1,0 +1,132 @@
+services:
+  # Raft Node 1
+  raft-node1:
+    build: .
+    privileged: true
+    container_name: raft-node1
+    networks:
+      raft-network:
+        ipv4_address: 172.25.0.11
+    environment:
+      - NODE_ID=node1
+      - NODE_HOST=raft-node1
+      - NODE_PORT=5000
+      - PEERS=node1:raft-node1:5000,node2:raft-node2:5000,node3:raft-node3:5000,node4:raft-node4:5000
+    # Normal command (without simulation):
+    # command: ["npm", "run", "start:node"]
+    command: ["sh", "-c", "tc qdisc add dev eth0 root netem delay 100ms 50ms reorder 8% corrupt 5% duplicate 2% loss 5% && npm run start:node"]
+
+  # Raft Node 2
+  raft-node2:
+    build: .
+    privileged: true
+    container_name: raft-node2
+    networks:
+      raft-network:
+        ipv4_address: 172.25.0.12
+    environment:
+      - NODE_ID=node2
+      - NODE_HOST=raft-node2
+      - NODE_PORT=5000
+      - PEERS=node1:raft-node1:5000,node2:raft-node2:5000,node3:raft-node3:5000,node4:raft-node4:5000
+    # Normal command (without simulation):
+    # command: ["npm", "run", "start:node"]
+    command: ["sh", "-c", "tc qdisc add dev eth0 root netem delay 100ms 50ms reorder 8% corrupt 5% duplicate 2% loss 5% && npm run start:node"]
+
+  # Raft Node 3
+  raft-node3:
+    build: .
+    privileged: true
+    container_name: raft-node3
+    networks:
+      raft-network:
+        ipv4_address: 172.25.0.13
+    environment:
+      - NODE_ID=node3
+      - NODE_HOST=raft-node3
+      - NODE_PORT=5000
+      - PEERS=node1:raft-node1:5000,node2:raft-node2:5000,node3:raft-node3:5000,node4:raft-node4:5000
+    # Normal command (without simulation):
+    # command: ["npm", "run", "start:node"]
+    command: ["sh", "-c", "tc qdisc add dev eth0 root netem delay 100ms 50ms reorder 8% corrupt 5% duplicate 2% loss 5% && npm run start:node"]
+
+  # Raft Node 4 
+  raft-node4:
+    build: .
+    privileged: true
+    container_name: raft-node4
+    networks:
+      raft-network:
+        ipv4_address: 172.25.0.14
+    environment:
+      - NODE_ID=node4
+      - NODE_HOST=raft-node4
+      - NODE_PORT=5000
+      - PEERS=node1:raft-node1:5000,node2:raft-node2:5000,node3:raft-node3:5000,node4:raft-node4:5000
+    # Normal command (without simulation):
+    # command: ["npm", "run", "start:node"]
+    command: ["sh", "-c", "tc qdisc add dev eth0 root netem delay 100ms 50ms reorder 8% corrupt 5% duplicate 2% loss 5% && npm run start:node"]
+
+
+  # Raft Node 5 (for membership change testing)
+  raft-node5:
+    build: .
+    privileged: true
+    container_name: raft-node5
+    networks:
+      raft-network:
+        ipv4_address: 172.25.0.15
+    environment:
+      - NODE_ID=node5
+      - NODE_HOST=raft-node5
+      - NODE_PORT=5000
+      - PEERS=
+    # Normal command (without simulation):
+    # command: ["npm", "run", "start:node"]
+    command: ["sh", "-c", "tc qdisc add dev eth0 root netem delay 100ms 50ms reorder 8% corrupt 5% duplicate 2% loss 5% && npm run start:node"]
+
+  # Raft Node 6 (for membership change testing)
+  raft-node6:
+    build: .
+    privileged: true
+    container_name: raft-node6
+    networks:
+      raft-network:
+        ipv4_address: 172.25.0.16
+    environment:
+      - NODE_ID=node6
+      - NODE_HOST=raft-node6
+      - NODE_PORT=5000
+      - PEERS=
+    # Normal command (without simulation):
+    # command: ["npm", "run", "start:node"]
+    command: ["sh", "-c", "tc qdisc add dev eth0 root netem delay 100ms 50ms reorder 8% corrupt 5% duplicate 2% loss 5% && npm run start:node"]
+
+  # Client container
+  raft-client:
+    build: .
+    container_name: raft-client
+    networks:
+      - raft-network
+    environment:
+      - RAFT_HOST=raft-node1
+      - RAFT_PORT=5000
+    command: ["sleep", "infinity"]
+
+  # Second Client container
+  raft-client2:
+    build: .
+    container_name: raft-client2
+    networks:
+      - raft-network
+    environment:
+      - RAFT_HOST=raft-node1
+      - RAFT_PORT=5000
+    command: ["sleep", "infinity"]
+
+networks:
+  raft-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.25.0.0/16

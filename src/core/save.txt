@@ -1,0 +1,816 @@
+# Raft Project Structure & Person 1 Code
+
+## Directory Structure
+
+```
+raft-consensus/
+├── src/
+│   ├── core/                    # Person 1 - Core Raft Logic
+│   │   ├── RaftNode.ts         # Main state machine
+│   │   ├── types.ts            # Shared types & enums
+│   │   └── timers.ts           # Heartbeat & election timers
+│   ├── log/                     # Person 2 - Log Management
+│   │   ├── LogManager.ts
+│   │   └── LogEntry.ts
+│   ├── rpc/                     # Person 3 - Communication
+│   │   ├── RPCServer.ts
+│   │   └── RPCClient.ts
+│   ├── app/                     # Person 3 - Application
+│   │   └── KVStore.ts
+│   └── client/                  # Person 3 - Client Interface
+│       └── cli.ts
+├── tests/                       # Person 3 - Testing
+│   └── raft.test.ts
+├── scripts/
+│   ├── start-node.ts           # Node starter script
+│   └── demo.sh                 # Demo automation
+├── logs/                        # Runtime logs (gitignored)
+├── data/                        # Persistent storage (gitignored)
+├── package.json
+├── tsconfig.json
+└── README.md
+```
+
+---
+
+## Setup Files
+
+### `package.json`
+
+```json
+{
+  "name": "raft-consensus",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "tsc",
+    "start:node": "ts-node scripts/start-node.ts",
+    "test": "jest",
+    "dev": "ts-node-dev --respawn"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.9.0",
+    "@grpc/proto-loader": "^0.7.10",
+    "commander": "^11.0.0",
+    "winston": "^3.11.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.1.0",
+    "ts-node": "^10.9.1",
+    "ts-node-dev": "^2.0.0",
+    "typescript": "^5.2.2"
+  }
+}
+```
+
+### `tsconfig.json`
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "commonjs",
+    "lib": ["ES2020"],
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "moduleResolution": "node"
+  },
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "dist", "tests"]
+}
+```
+
+---
+
+## Person 1 Code: Core Raft Logic
+
+### `src/core/types.ts`
+
+```typescript
+// Shared types for entire project
+
+export enum NodeState {
+  FOLLOWER = 'FOLLOWER',
+  CANDIDATE = 'CANDIDATE',
+  LEADER = 'LEADER'
+}
+
+export interface NodeAddress {
+  id: string;
+  host: string;
+  port: number;
+}
+
+export interface RaftNodeConfig {
+  id: string;
+  host: string;
+  port: number;
+  peers: NodeAddress[];
+  heartbeatInterval: number;      // ms, default 1000
+  electionTimeoutMin: number;     // ms, default 2000
+  electionTimeoutMax: number;     // ms, default 3000
+}
+
+// RPC Request/Response types (interface untuk Person 2 & 3)
+
+export interface AppendEntriesRequest {
+  term: number;
+  leaderId: string;
+  prevLogIndex: number;
+  prevLogTerm: number;
+  entries: any[];  // LogEntry[] - Person 2 akan define
+  leaderCommit: number;
+}
+
+export interface AppendEntriesResponse {
+  term: number;
+  success: boolean;
+  matchIndex?: number;
+}
+
+export interface RequestVoteRequest {
+  term: number;
+  candidateId: string;
+  lastLogIndex: number;
+  lastLogTerm: number;
+}
+
+export interface RequestVoteResponse {
+  term: number;
+  voteGranted: boolean;
+}
+```
+
+### `src/core/timers.ts`
+
+```typescript
+import { EventEmitter } from 'events';
+
+export class RaftTimers extends EventEmitter {
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private electionTimer: NodeJS.Timeout | null = null;
+  
+  private heartbeatInterval: number;
+  private electionTimeoutMin: number;
+  private electionTimeoutMax: number;
+
+  constructor(
+    heartbeatInterval: number,
+    electionTimeoutMin: number,
+    electionTimeoutMax: number
+  ) {
+    super();
+    this.heartbeatInterval = heartbeatInterval;
+    this.electionTimeoutMin = electionTimeoutMin;
+    this.electionTimeoutMax = electionTimeoutMax;
+  }
+
+  // Start periodic heartbeat (Leader only)
+  startHeartbeat() {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      this.emit('heartbeat');
+    }, this.heartbeatInterval);
+  }
+
+  stopHeartbeat() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  // Start election timeout with random interval (Follower/Candidate)
+  resetElectionTimeout() {
+    this.stopElectionTimeout();
+    const timeout = this.randomElectionTimeout();
+    this.electionTimer = setTimeout(() => {
+      this.emit('electionTimeout');
+    }, timeout);
+  }
+
+  stopElectionTimeout() {
+    if (this.electionTimer) {
+      clearTimeout(this.electionTimer);
+      this.electionTimer = null;
+    }
+  }
+
+  private randomElectionTimeout(): number {
+    return Math.floor(
+      Math.random() * (this.electionTimeoutMax - this.electionTimeoutMin) + 
+      this.electionTimeoutMin
+    );
+  }
+
+  stopAll() {
+    this.stopHeartbeat();
+    this.stopElectionTimeout();
+  }
+}
+```
+
+### `src/core/RaftNode.ts`
+
+```typescript
+import { EventEmitter } from 'events';
+import {
+  NodeState,
+  NodeAddress,
+  RaftNodeConfig,
+  LogRequest,
+  LogResponse,
+  VoteRequest,
+  VoteResponse
+} from './types';
+import { RaftTimers } from './timers';
+import { Logger } from 'winston';
+
+export class RaftNode extends EventEmitter {
+  // Persistent state (must be saved to disk before responding to RPCs)
+  public currentTerm: number = 0;
+  public votedFor: string | null = null;
+  // log is managed by Person 2's LogManager
+  
+  // Volatile state on all servers
+  public currentRole: NodeState = NodeState.FOLLOWER;
+  public currentLeader: string | null = null;
+  public commitLength: number = 0;
+  
+  // Volatile state on leaders (reinitialized after election)
+  private sentLength: Map<string, number> = new Map();
+  private ackedLength: Map<string, number> = new Map();
+  
+  // Vote tracking
+  private votesReceived: Set<string> = new Set();
+  
+  // Config & utilities
+  private config: RaftNodeConfig;
+  private timers: RaftTimers;
+  private logger: Logger;
+
+  constructor(config: RaftNodeConfig, logger: Logger) {
+    super();
+    this.config = config;
+    this.logger = logger;
+    
+    this.timers = new RaftTimers(
+      config.heartbeatInterval,
+      config.electionTimeoutMin,
+      config.electionTimeoutMax
+    );
+
+    // Timer event handlers
+    this.timers.on('heartbeat', () => this.onPeriodicHeartbeat());
+    this.timers.on('electionTimeout', () => this.onElectionTimeout());
+    
+    // Initialize as per pseudocode (1/9)
+    this.initialize();
+  }
+
+  // ============ Raft (1/9): Initialization ============
+
+  private initialize() {
+    this.currentTerm = 0;
+    this.votedFor = null;
+    // log := ⟨⟩ - Person 2 handles this
+    this.commitLength = 0;
+    this.currentRole = NodeState.FOLLOWER;
+    this.currentLeader = null;
+    this.votesReceived = new Set();
+    this.sentLength = new Map();
+    this.ackedLength = new Map();
+  }
+
+  // ============ Recovery from Crash ============
+
+  async start() {
+    // Load persistent state (currentTerm, votedFor, log)
+    await this.loadPersistentState();
+    
+    // On recovery from crash (pseudocode 1/9)
+    this.currentRole = NodeState.FOLLOWER;
+    this.currentLeader = null;
+    this.votesReceived = new Set();
+    this.sentLength = new Map();
+    this.ackedLength = new Map();
+    
+    this.logger.info(`[${this.config.id}] Starting as FOLLOWER, term=${this.currentTerm}`);
+    this.timers.resetElectionTimeout();
+  }
+
+  stop() {
+    this.timers.stopAll();
+    this.logger.info(`[${this.config.id}] Node stopped`);
+  }
+
+  private async loadPersistentState() {
+    const state = await this.loadFromDisk();
+    if (state) {
+      this.currentTerm = state.currentTerm;
+      this.votedFor = state.votedFor;
+      this.logger.info(`[${this.config.id}] Recovered: term=${this.currentTerm}, votedFor=${this.votedFor}`);
+    }
+  }
+
+  private async savePersistentState() {
+    await this.saveToDisk({
+      currentTerm: this.currentTerm,
+      votedFor: this.votedFor
+    });
+  }
+
+  private async loadFromDisk(): Promise<{currentTerm: number, votedFor: string | null} | null> {
+    // TODO: Person 2 implements actual disk I/O
+    return null;
+  }
+
+  private async saveToDisk(state: any): Promise<void> {
+    // TODO: Person 2 implements actual disk I/O
+  }
+
+  // ============ Raft (1/9): Election Timeout ============
+
+  private onElectionTimeout() {
+    // on node nodeId suspects leader has failed, or on election timeout
+    this.logger.warn(`[${this.config.id}] Election timeout - Starting election`);
+    
+    this.currentTerm = this.currentTerm + 1;
+    this.currentRole = NodeState.CANDIDATE;
+    this.votedFor = this.config.id;
+    this.votesReceived = new Set([this.config.id]);
+    
+    this.savePersistentState(); // Save before sending vote requests
+    
+    let lastTerm = 0;
+    const logLength = this.getLogLength(); // Person 2 implements
+    if (logLength > 0) {
+      lastTerm = this.getLogTerm(logLength - 1); // Person 2 implements
+    }
+    
+    const msg: VoteRequest = {
+      candidateId: this.config.id,
+      term: this.currentTerm,
+      logLength: logLength,
+      lastTerm: lastTerm
+    };
+    
+    this.logger.info(`[${this.config.id}] Requesting votes for term ${this.currentTerm}`);
+    
+    // Send to all nodes
+    this.config.peers.forEach(node => {
+      this.emit('sendVoteRequest', node, msg);
+    });
+    
+    // Restart election timer
+    this.timers.resetElectionTimeout();
+  }
+
+  // ============ Raft (2/9): Voting on a New Leader ============
+
+  public handleVoteRequest(request: VoteRequest): VoteResponse {
+    // on receiving (VoteRequest, cId, cTerm, cLogLength, cLogTerm)
+    const { candidateId, term: cTerm, logLength: cLogLength, lastTerm: cLogTerm } = request;
+    
+    this.logger.info(`[${this.config.id}] Received VoteRequest from ${candidateId}, term=${cTerm}`);
+    
+    if (cTerm > this.currentTerm) {
+      this.currentTerm = cTerm;
+      this.currentRole = NodeState.FOLLOWER;
+      this.votedFor = null;
+      this.savePersistentState();
+    }
+    
+    let lastTerm = 0;
+    const logLength = this.getLogLength();
+    if (logLength > 0) {
+      lastTerm = this.getLogTerm(logLength - 1);
+    }
+    
+    const logOk = (cLogTerm > lastTerm) || 
+                  (cLogTerm === lastTerm && cLogLength >= logLength);
+    
+    if (cTerm === this.currentTerm && logOk && 
+        (this.votedFor === candidateId || this.votedFor === null)) {
+      this.votedFor = candidateId;
+      this.savePersistentState();
+      this.timers.resetElectionTimeout(); // Reset when granting vote
+      this.logger.info(`[${this.config.id}] Granted vote to ${candidateId}`);
+      return {
+        voterId: this.config.id,
+        term: this.currentTerm,
+        granted: true
+      };
+    } else {
+      return {
+        voterId: this.config.id,
+        term: this.currentTerm,
+        granted: false
+      };
+    }
+  }
+
+  // ============ Raft (3/9): Collecting Votes ============
+
+  public handleVoteResponse(response: VoteResponse) {
+    // on receiving (VoteResponse, voterId, term, granted)
+    const { voterId, term, granted } = response;
+    
+    if (this.currentRole === NodeState.CANDIDATE && 
+        term === this.currentTerm && granted) {
+      
+      this.votesReceived.add(voterId);
+      this.logger.info(`[${this.config.id}] Vote from ${voterId}, total=${this.votesReceived.size}`);
+      
+      const nodesCount = this.config.peers.length + 1; // +1 for self
+      if (this.votesReceived.size >= Math.ceil(nodesCount / 2)) {
+        // Won election
+        this.currentRole = NodeState.LEADER;
+        this.currentLeader = this.config.id;
+        
+        this.logger.info(`[${this.config.id}] Won election for term ${this.currentTerm}`);
+        
+        // Cancel election timer, start heartbeat
+        this.timers.stopElectionTimeout();
+        this.timers.startHeartbeat();
+        
+        // Initialize leader state
+        const logLength = this.getLogLength();
+        this.config.peers.forEach(peer => {
+          this.sentLength.set(peer.id, logLength);
+          this.ackedLength.set(peer.id, 0);
+          this.replicateLog(peer.id);
+        });
+      }
+    } else if (term > this.currentTerm) {
+      this.currentTerm = term;
+      this.currentRole = NodeState.FOLLOWER;
+      this.votedFor = null;
+      this.timers.stopHeartbeat();
+      this.timers.resetElectionTimeout();
+      this.savePersistentState();
+    }
+  }
+
+  // ============ Raft (4/9): Broadcasting Messages (Periodic Heartbeat) ============
+
+  private onPeriodicHeartbeat() {
+    // periodically at node nodeId
+    if (this.currentRole === NodeState.LEADER) {
+      this.config.peers.forEach(peer => {
+        this.replicateLog(peer.id);
+      });
+    }
+  }
+
+  // Public method for client requests (broadcast msg)
+  public broadcastMessage(msg: any) {
+    // on request to broadcast msg at node nodeId
+    if (this.currentRole === NodeState.LEADER) {
+      // append the record (msg: msg, term: currentTerm) to log
+      this.appendToLog(msg, this.currentTerm); // Person 2 implements
+      
+      const logLength = this.getLogLength();
+      this.ackedLength.set(this.config.id, logLength);
+      
+      this.config.peers.forEach(peer => {
+        this.replicateLog(peer.id);
+      });
+    } else {
+      // forward the request to currentLeader via a FIFO link
+      this.logger.warn(`[${this.config.id}] Not leader, forward to ${this.currentLeader}`);
+      this.emit('forwardToLeader', this.currentLeader, msg);
+    }
+  }
+
+  // ============ Raft (5/9): Replicating from Leader to Followers ============
+
+  private replicateLog(followerId: string) {
+    // function ReplicateLog(leaderId, followerId)
+    const prefixLen = this.sentLength.get(followerId)!;
+    
+    // suffix := ⟨log[prefixLen], log[prefixLen + 1], ..., log[log.length − 1]⟩
+    const suffix = this.getLogSlice(prefixLen); // Person 2 implements
+    
+    let prefixTerm = 0;
+    if (prefixLen > 0) {
+      prefixTerm = this.getLogTerm(prefixLen - 1);
+    }
+    
+    const msg: LogRequest = {
+      leaderId: this.config.id,
+      term: this.currentTerm,
+      prefixLen: prefixLen,
+      prefixTerm: prefixTerm,
+      commitLength: this.commitLength,
+      suffix: suffix
+    };
+    
+    this.logger.debug(`[${this.config.id}] ReplicateLog to ${followerId}, prefixLen=${prefixLen}, entries=${suffix.length}`);
+    
+    const peer = this.config.peers.find(p => p.id === followerId);
+    if (peer) {
+      this.emit('sendLogRequest', peer, msg);
+    }
+  }
+
+  // ============ Raft (6/9): Followers Receiving Messages ============
+
+  public handleLogRequest(request: LogRequest): LogResponse {
+    // on receiving (LogRequest, leaderId, term, prefixLen, prefixTerm, leaderCommit, suffix)
+    const { leaderId, term, prefixLen, prefixTerm, commitLength: leaderCommit, suffix } = request;
+    
+    this.logger.debug(`[${this.config.id}] Received LogRequest from ${leaderId}, term=${term}, entries=${suffix.length}`);
+    
+    if (term > this.currentTerm) {
+      this.currentTerm = term;
+      this.votedFor = null;
+      this.timers.stopHeartbeat();
+      this.savePersistentState();
+    }
+    
+    if (term === this.currentTerm) {
+      this.currentRole = NodeState.FOLLOWER;
+      this.currentLeader = leaderId;
+      this.timers.resetElectionTimeout();
+    }
+    
+    const logLength = this.getLogLength();
+    const logOk = (logLength >= prefixLen) && 
+                  (prefixLen === 0 || this.getLogTerm(prefixLen - 1) === prefixTerm);
+    
+    if (term === this.currentTerm && logOk) {
+      this.appendEntries(prefixLen, leaderCommit, suffix); // Person 2 implements (7/9)
+      const ack = prefixLen + suffix.length;
+      return {
+        followerId: this.config.id,
+        term: this.currentTerm,
+        ack: ack,
+        success: true
+      };
+    } else {
+      return {
+        followerId: this.config.id,
+        term: this.currentTerm,
+        ack: 0,
+        success: false
+      };
+    }
+  }
+
+  // ============ Raft (8/9): Leader Receiving Log Acknowledgements ============
+
+  public handleLogResponse(followerId: string, response: LogResponse) {
+    // on receiving (LogResponse, follower, term, ack, success)
+    const { term, ack, success } = response;
+    
+    if (term === this.currentTerm && this.currentRole === NodeState.LEADER) {
+      if (success === true && ack >= this.ackedLength.get(followerId)!) {
+        this.sentLength.set(followerId, ack);
+        this.ackedLength.set(followerId, ack);
+        this.commitLogEntries(); // (9/9)
+      } else if (this.sentLength.get(followerId)! > 0) {
+        // Decrement and retry
+        const currentSent = this.sentLength.get(followerId)!;
+        this.sentLength.set(followerId, currentSent - 1);
+        this.replicateLog(followerId);
+      }
+    } else if (term > this.currentTerm) {
+      this.currentTerm = term;
+      this.currentRole = NodeState.FOLLOWER;
+      this.votedFor = null;
+      this.timers.stopHeartbeat();
+      this.timers.resetElectionTimeout();
+      this.savePersistentState();
+    }
+  }
+
+  // ============ Raft (9/9): Leader Committing Log Entries ============
+
+  private commitLogEntries() {
+    // function CommitLogEntries
+    const nodesCount = this.config.peers.length + 1;
+    const minAcks = Math.ceil(nodesCount / 2);
+    
+    // Find highest log index that's been replicated to majority
+    const ready: number[] = [];
+    const logLength = this.getLogLength();
+    
+    for (let len = 1; len <= logLength; len++) {
+      const acks = this.countAcks(len);
+      if (acks >= minAcks) {
+        ready.push(len);
+      }
+    }
+    
+    if (ready.length > 0) {
+      const maxReady = Math.max(...ready);
+      if (maxReady > this.commitLength && 
+          this.getLogTerm(maxReady - 1) === this.currentTerm) {
+        
+        // Deliver log entries to application
+        for (let i = this.commitLength; i < maxReady; i++) {
+          const logEntry = this.getLogEntry(i); // Person 2 implements
+          this.deliverToApplication(logEntry.msg); // Person 3 implements
+        }
+        
+        this.commitLength = maxReady;
+        this.logger.info(`[${this.config.id}] Committed up to index ${this.commitLength}`);
+      }
+    }
+  }
+
+  private countAcks(length: number): number {
+    // acks(length) = |{n ∈ nodes | ackedLength[n] ≥ length}|
+    let count = 0;
+    
+    // Count self
+    if (this.getLogLength() >= length) {
+      count++;
+    }
+    
+    // Count peers
+    this.config.peers.forEach(peer => {
+      if ((this.ackedLength.get(peer.id) || 0) >= length) {
+        count++;
+      }
+    });
+    
+    return count;
+  }
+
+  // ============ Helper Methods (Person 2 Implements) ============
+
+  private getLogLength(): number {
+    // TODO: Person 2 implements - return log.length
+    return 0;
+  }
+
+  private getLogTerm(index: number): number {
+    // TODO: Person 2 implements - return log[index].term
+    return 0;
+  }
+
+  private getLogSlice(startIndex: number): any[] {
+    // TODO: Person 2 implements - return log[startIndex:]
+    return [];
+  }
+
+  private getLogEntry(index: number): any {
+    // TODO: Person 2 implements - return log[index]
+    return null;
+  }
+
+  private appendToLog(msg: any, term: number) {
+    // TODO: Person 2 implements - append {msg, term} to log
+  }
+
+  private appendEntries(prefixLen: number, leaderCommit: number, suffix: any[]) {
+    // TODO: Person 2 implements - Raft (7/9) logic
+  }
+
+  private deliverToApplication(msg: any) {
+    // TODO: Person 3 implements - apply to KVStore
+    this.emit('applyCommand', msg);
+  }
+
+  // ============ Public API ============
+
+  public getState(): NodeState {
+    return this.currentRole;
+  }
+
+  public getLeaderId(): string | null {
+    return this.currentLeader;
+  }
+
+  public isLeader(): boolean {
+    return this.currentRole === NodeState.LEADER;
+  }
+
+  public getCurrentTerm(): number {
+    return this.currentTerm;
+  }
+
+  public getCommitLength(): number {
+    return this.commitLength;
+  }
+}
+```
+
+---
+
+## Testing Person 1 Code
+
+### `tests/raft-core.test.ts`
+
+```typescript
+import { RaftNode } from '../src/core/RaftNode';
+import { NodeState, RaftNodeConfig } from '../src/core/types';
+import { createLogger, format, transports } from 'winston';
+
+describe('RaftNode Core', () => {
+  const createTestNode = (id: string, peers: any[] = []): RaftNode => {
+    const config: RaftNodeConfig = {
+      id,
+      host: 'localhost',
+      port: 5000,
+      peers,
+      heartbeatInterval: 100,
+      electionTimeoutMin: 200,
+      electionTimeoutMax: 300
+    };
+
+    const logger = createLogger({
+      level: 'error',
+      format: format.simple(),
+      transports: [new transports.Console()]
+    });
+
+    return new RaftNode(config, logger);
+  };
+
+  test('Node starts as FOLLOWER', () => {
+    const node = createTestNode('node1');
+    node.start();
+    expect(node.getState()).toBe(NodeState.FOLLOWER);
+    node.stop();
+  });
+
+  test('Election timeout triggers candidate state', (done) => {
+    const node = createTestNode('node1');
+    node.start();
+
+    setTimeout(() => {
+      expect(node.getState()).toBe(NodeState.CANDIDATE);
+      expect(node.getCurrentTerm()).toBe(1);
+      node.stop();
+      done();
+    }, 350); // After election timeout
+  }, 500);
+
+  test('Node becomes leader with majority votes', () => {
+    const peers = [
+      { id: 'node2', host: 'localhost', port: 5001 },
+      { id: 'node3', host: 'localhost', port: 5002 }
+    ];
+    const node = createTestNode('node1', peers);
+    
+    // Mock vote responses
+    node.on('requestVote', (peer, request, callback) => {
+      callback({ term: request.term, voteGranted: true });
+    });
+
+    node.start();
+    
+    setTimeout(() => {
+      expect(node.getState()).toBe(NodeState.LEADER);
+      node.stop();
+    }, 350);
+  });
+});
+```
+
+---
+
+## Integration Points for Person 2 & 3
+
+### Person 2 (Log Manager) needs to implement:
+- `getLastLogIndex()` 
+- `getLastLogTerm()`
+- `getLogTerm(index)`
+- `appendEntries()` logic
+- `commitIndex` management
+
+### Person 3 (RPC Layer) needs to:
+- Listen to `'appendEntries'` event from RaftNode
+- Listen to `'requestVote'` event from RaftNode
+- Call `handleAppendEntries()` when RPC received
+- Call `handleRequestVote()` when RPC received
+
+---
+
+## Next Steps
+
+1. **Setup project**: 
+   ```bash
+   npm install
+   npm run build
+   ```
+
+2. **Test Person 1 code**:
+   ```bash
+   npm test
+   ```
+
+3. **Wait for Person 2** to implement `LogManager.ts`
+
+4. **Wait for Person 3** to implement RPC layer
+
+5. **Integration**: Connect all three parts via events & method calls
