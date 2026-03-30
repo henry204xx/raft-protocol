@@ -1,4 +1,4 @@
-# Tugas Besar Sistem Paralel dan Terdistribusi 2025
+# Raft Protocol Implementation
 
 # MPI_Init - K02
 
@@ -45,16 +45,9 @@
    ```bash
    add_member node5 raft-node5 5000
    ```
+## Features
 
-## Status Fitur
-<p>Note: status bisa (selesai, setengah jadi, blm selesai)</p><br/>
-
-| Fitur               | Status       |
-|---------------------|--------------|
-| Heartbeat          | selesai      |
-| Leader Election    | selesai      |
-| Log Replication    | selesai      |
-| Membership Change  | selesai |
-| Unit Testing (bonus)| selesai  |
-| Transaction (bonus) | blm selesai  |
-| Log Compaciton (bonus)| blm selesai  |
+- Heartbeat  
+- Leader Election  
+- Log Replication  
+- Membership Change  
