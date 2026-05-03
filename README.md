@@ -2,9 +2,9 @@
 
 # MPI_Init - K02
 
-## Anggota Kelompok
+## Contributors
 
-| Nama           | NIM        |
+| Name           | NIM        |
 |----------------|------------|
 |    Noumisyifa Nabila Nareswari            |   13523058         |
 |    Sabilul Huda            |   13523072         |
